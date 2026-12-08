@@ -1,0 +1,5 @@
+# Servono solo a hmm_regimes.py; download_candles.py usa la sola libreria standard.
+hmmlearn>=0.3
+numpy
+pandas
+matplotlib
