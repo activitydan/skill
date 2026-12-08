@@ -180,6 +180,21 @@ class RegimeModel:
     def observations(self, features: pd.DataFrame) -> np.ndarray:
         return ((self._model_input(features) - self.center) / self.scale).to_numpy()
 
+    def has_trend_states(self, min_separation: float = 0.5) -> bool:
+        """True se il modello ha davvero uno stato rialzista e uno ribassista.
+
+        Su campioni lunghi EM a volte converge a una soluzione in cui gli stati
+        si distinguono solo per volatilita' e i rendimenti medi sono tutti ~0:
+        in quel caso "trend_su" e "trend_giu" sarebbero nomi senza contenuto.
+        Si richiede che i rendimenti medi estremi distino da zero almeno
+        `min_separation` deviazioni standard del rendimento.
+        """
+        standardized_returns = self.hmm.means_[:, 0]
+        return bool(
+            standardized_returns.max() >= min_separation
+            and standardized_returns.min() <= -min_separation
+        )
+
     def probabilities(self, features: pd.DataFrame, causal: bool) -> pd.DataFrame:
         """Probabilita' di ogni stato per candela, colonne `p_<nome stato>`."""
         observations = self.observations(features)

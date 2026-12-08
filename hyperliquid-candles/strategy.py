@@ -193,8 +193,24 @@ def position_size(kelly_frac: float, stop_distance: float, params: Params) -> tu
     return fraction * stop_distance, fraction
 
 
-def backtest(data: pd.DataFrame, params: Params) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Applica le regole candela per candela. Ingresso all'apertura successiva."""
+SKIP_REASONS = {
+    "sotto_soglia": "stato sotto la soglia di probabilita'",
+    "kelly_non_stimabile": "Half-Kelly non ancora stimabile (poche operazioni chiuse)",
+    "kelly_non_positivo": "Half-Kelly <= 0",
+    "altra_posizione": "un'altra posizione era gia' aperta",
+    "rapporto_basso": "obiettivo piu' vicino dello stop",
+}
+
+
+def backtest(data: pd.DataFrame, params: Params) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
+    """Applica le regole candela per candela. Ingresso all'apertura successiva.
+
+    Ogni segnale diventa un'operazione seguita fino alla chiusura, anche quando
+    la dimensione e' zero: il suo esito serve a stimare Kelly per la strategia.
+    Le operazioni "eseguite" sono quelle con dimensione > 0, al massimo una alla
+    volta; quelle solo simulate non bloccano le altre (al massimo una aperta per
+    strategia). Restituisce decisioni per candela, operazioni e segnali saltati.
+    """
     arrays = {c: data[c].to_numpy(dtype=float) for c in
               ("open", "high", "low", "close", "atr", "ema", "range_high", "range_low")}
     probabilities = data[[f"p_{name}" for name in STATE_NAMES]].to_numpy()
@@ -207,32 +223,39 @@ def backtest(data: pd.DataFrame, params: Params) -> tuple[pd.DataFrame, pd.DataF
     closed_r: dict[str, list[float]] = {name: [] for name in STATE_NAMES}
     trades: list[dict] = []
     rows: list[dict] = []
+    skipped = {reason: 0 for reason in SKIP_REASONS}
+    open_positions: dict[str, dict] = {}  # al massimo una per strategia
     pending: Signal | None = None
-    position: dict | None = None
+    last_below_threshold = None
 
-    def close_position(i: int, price: float, reason: str) -> None:
-        nonlocal equity, position
-        side, entry = position["side"], position["entry"]
-        risk_per_unit = position["risk_per_unit"]
-        r_gross = side * (price - entry) / risk_per_unit
-        r_multiple = r_gross - fee * (entry + price) / risk_per_unit
-        pnl = position["risk_fraction"] * position["equity_at_entry"] * r_multiple
+    def net_r(position: dict, price: float) -> tuple[float, float]:
+        """Risultato lordo e netto, in multipli del rischio, uscendo a `price`."""
+        side, entry, risk = position["side"], position["entry"], position["risk_per_unit"]
+        gross = side * (price - entry) / risk
+        return gross, gross - fee * (entry + price) / risk
+
+    def close_position(position: dict, i: int, price: float, reason: str) -> None:
+        nonlocal equity
+        r_gross, r_net = net_r(position, price)
+        pnl = position["risk_fraction"] * position["equity_at_entry"] * r_net
         equity += pnl
         if reason != "fine dati":
-            closed_r[position["strategy"]].append(r_multiple)
+            closed_r[position["strategy"]].append(r_net)
         trades.append(
             {
                 "strategia": position["strategy"],
-                "lato": "long" if side > 0 else "short",
+                "lato": "long" if position["side"] > 0 else "short",
+                "eseguita": position["risk_fraction"] > 0,
+                "motivo_non_eseguita": position["skip"],
                 "entrata_utc": position["entry_time"],
-                "prezzo_entrata": entry,
+                "prezzo_entrata": position["entry"],
                 "stop": position["stop"],
                 "target": position["target"],
                 "uscita_utc": times[i],
                 "prezzo_uscita": price,
                 "motivo_uscita": reason,
                 "r_lordo": r_gross,
-                "r_netto": r_multiple,
+                "r_netto": r_net,
                 "kelly": position["kelly"],
                 "rischio_%_conto": position["risk_fraction"] * 100,
                 "posizione_%_conto": position["notional_fraction"] * 100,
@@ -240,58 +263,86 @@ def backtest(data: pd.DataFrame, params: Params) -> tuple[pd.DataFrame, pd.DataF
                 "conto_dopo": equity,
             }
         )
-        position = None
+        del open_positions[position["strategy"]]
 
     for i in range(n):
         open_, high, low, close = (arrays[k][i] for k in ("open", "high", "low", "close"))
 
         # 1) Eventuale ingresso deciso alla chiusura precedente.
-        if pending is not None and position is None:
+        if pending is not None and pending.strategy not in open_positions:
             entry, side, stop = open_, pending.side, pending.stop
             risk_per_unit = side * (entry - stop)
             target = pending.target
             if target is None and risk_per_unit > 0:
                 target = entry + side * params.reward_risk * risk_per_unit
-            reward_per_unit = side * (target - entry) if target is not None else -1
-            if risk_per_unit > 0 and reward_per_unit / risk_per_unit >= params.min_reward_risk:
+            reward_per_unit = side * (target - entry) if target is not None else -1.0
+            if risk_per_unit <= 0 or reward_per_unit / risk_per_unit < params.min_reward_risk:
+                skipped["rapporto_basso"] += 1
+            else:
                 kelly = kelly_estimate(closed_r[pending.strategy], params)
-                risk_fraction, notional_fraction = position_size(
-                    kelly["fraction"], risk_per_unit / entry, params
-                )
-                position = {
+                if kelly["n"] < params.kelly_min_trades:
+                    skip = "kelly_non_stimabile"
+                elif kelly["fraction"] <= 0:
+                    skip = "kelly_non_positivo"
+                elif any(p["risk_fraction"] > 0 for p in open_positions.values()):
+                    skip = "altra_posizione"
+                else:
+                    skip = ""
+                if skip:
+                    skipped[skip] += 1
+                    risk_fraction = notional_fraction = 0.0
+                else:
+                    risk_fraction, notional_fraction = position_size(
+                        kelly["fraction"], risk_per_unit / entry, params
+                    )
+                open_positions[pending.strategy] = {
                     "strategy": pending.strategy, "side": side, "entry": entry,
                     "stop": stop, "target": target, "risk_per_unit": risk_per_unit,
-                    "entry_time": times[i], "kelly": kelly["kelly"],
+                    "entry_time": times[i], "kelly": kelly["kelly"], "skip": skip,
                     "risk_fraction": risk_fraction, "notional_fraction": notional_fraction,
                     "equity_at_entry": equity,
                 }
         pending = None
 
-        # 2) Gestione della posizione aperta: prima lo stop (ipotesi prudente se
+        # 2) Gestione delle posizioni aperte: prima lo stop (ipotesi prudente se
         #    stop e obiettivo cadono nella stessa candela), poi l'obiettivo.
         state = STATE_NAMES[best[i]]
         confident = probabilities[i, best[i]] >= params.threshold
-        if position is not None:
+        for position in list(open_positions.values()):
             side, stop, target = position["side"], position["stop"], position["target"]
             if (side > 0 and low <= stop) or (side < 0 and high >= stop):
                 # Se la candela apre gia' oltre lo stop si esce all'apertura (peggio).
                 gapped = (side > 0 and open_ < stop) or (side < 0 and open_ > stop)
-                close_position(i, open_ if gapped else stop, "stop loss")
+                close_position(position, i, open_ if gapped else stop, "stop loss")
             elif (side > 0 and high >= target) or (side < 0 and low <= target):
-                close_position(i, target, "obiettivo")
+                close_position(position, i, target, "obiettivo")
             elif confident and (
                 (side > 0 and state == "trend_giu") or (side < 0 and state == "trend_su")
             ):
-                close_position(i, close, "trend contrario")
+                close_position(position, i, close, "trend contrario")
 
-        # 3) Nuovo segnale, solo da fermi e solo con stato abbastanza probabile.
+        # 3) Nuovo segnale per la strategia dello stato, se non ha gia' una posizione.
+        #    Sotto la soglia di probabilita' non si fa niente: si conta solo il
+        #    segnale che la strategia avrebbe dato (una volta per episodio).
         signal = None
-        if position is None and confident and i < n - 1:
-            signal = signal_at(i, state, arrays, params)
-            pending = signal
-        elif position is None and confident:
-            signal = signal_at(i, state, arrays, params)  # ultima candela: solo indicazione
+        below_threshold = None
+        if state not in open_positions:
+            candidate = signal_at(i, state, arrays, params)
+            if confident:
+                signal = candidate
+                if i < n - 1:
+                    pending = candidate
+            elif candidate is not None:
+                below_threshold = (state, candidate.side)
+                if below_threshold != last_below_threshold:
+                    skipped["sotto_soglia"] += 1
+        last_below_threshold = below_threshold
 
+        # Conto valutato ai prezzi di chiusura, posizione aperta compresa.
+        real = [p for p in open_positions.values() if p["risk_fraction"] > 0]
+        unrealized = sum(
+            p["risk_fraction"] * p["equity_at_entry"] * net_r(p, close)[1] for p in real
+        )
         rows.append(
             {
                 "open_time_utc": times[i],
@@ -301,56 +352,194 @@ def backtest(data: pd.DataFrame, params: Params) -> tuple[pd.DataFrame, pd.DataF
                 "strategia": state if confident else "nessuna",
                 "segnale": "" if signal is None else ("long" if signal.side > 0 else "short"),
                 "stop_segnale": np.nan if signal is None else signal.stop,
-                "posizione": "flat" if position is None
-                else ("long" if position["side"] > 0 else "short"),
-                "conto": equity,
+                "posizione": "flat" if not real else ("long" if real[0]["side"] > 0 else "short"),
+                "conto": equity + unrealized,
             }
         )
 
-    if position is not None:
-        close_position(n - 1, arrays["close"][-1], "fine dati")
+    for position in list(open_positions.values()):
+        close_position(position, n - 1, arrays["close"][-1], "fine dati")
 
-    return pd.DataFrame(rows), pd.DataFrame(trades)
+    return pd.DataFrame(rows), pd.DataFrame(trades), skipped
 
 
 def walk_forward_probabilities(
     features: pd.DataFrame, warmup: int, refit_every: int, seed: int
-) -> tuple[pd.DataFrame, RegimeModel, int]:
+) -> tuple[pd.DataFrame, RegimeModel, dict]:
     """Probabilita' causali senza guardare avanti, ne' nei dati ne' nei parametri.
 
     L'HMM viene stimato sulle prime `warmup` candele e poi ristimato ogni
     `refit_every` candele su tutto lo storico disponibile in quel momento. Ogni
     blocco di candele riceve le probabilita' del modello stimato prima di esso.
+    Se una ristima non ha stati di trend riconoscibili (vedi
+    `RegimeModel.has_trend_states`) viene scartata e resta in uso la precedente.
     """
-    blocks, start, refits, model = [], warmup, 0, None
+    blocks, start, model = [], warmup, None
+    counts = {"stime": 0, "scartate": 0}
+    total = -(-(len(features) - warmup) // refit_every)
     while start < len(features):
         end = min(start + refit_every, len(features))
-        model = RegimeModel(features.iloc[:start], "regimi", 1, seed)
-        refits += 1
+        candidate = RegimeModel(features.iloc[:start], "regimi", 1, seed)
+        counts["stime"] += 1
+        if model is None or candidate.has_trend_states():
+            model = candidate
+        else:
+            counts["scartate"] += 1
         blocks.append(model.probabilities(features.iloc[:end], causal=True).iloc[start:end])
         start = end
-    return pd.concat(blocks), model, refits
+        if total > 20 and counts["stime"] % 20 == 0:
+            print(f"  HMM: {counts['stime']}/{total} stime", file=sys.stderr)
+    return pd.concat(blocks), model, counts
 
 
 def strategy_table(trades: pd.DataFrame, params: Params) -> pd.DataFrame:
     rows = []
     for name in STATE_NAMES:
         subset = trades[(trades["strategia"] == name) & (trades["motivo_uscita"] != "fine dati")]
+        executed = subset[subset["eseguita"]]
         kelly = kelly_estimate(subset["r_netto"].tolist(), params)
         rows.append(
             {
                 "strategia": name,
-                "operazioni": len(subset),
+                "segnali": len(subset),
                 "vincenti_%": (subset["r_netto"] > 0).mean() * 100 if len(subset) else np.nan,
                 "R_lordo": subset["r_lordo"].mean() if len(subset) else np.nan,
                 "R_netto": subset["r_netto"].mean() if len(subset) else np.nan,
                 "payoff_b": kelly["b"],
                 "kelly_%": kelly["kelly"] * 100,
                 "half_kelly_%": kelly["fraction"] * 100,
-                "pnl": subset["pnl"].sum(),
+                "eseguite": len(executed),
+                "pnl": executed["pnl"].sum(),
             }
         )
     return pd.DataFrame(rows).set_index("strategia")
+
+
+def performance(per_candle: pd.DataFrame, trades: pd.DataFrame, params: Params) -> dict:
+    """Numeri di sintesi del backtest sulle operazioni eseguite (dimensione > 0)."""
+    executed = trades[trades["eseguita"]] if len(trades) else trades
+    equity = per_candle["conto"]
+    drawdown = equity / equity.cummax() - 1
+    trough = int(drawdown.idxmin())
+    peak = int(equity.iloc[: trough + 1].idxmax())
+    wins = executed[executed["pnl"] > 0]["pnl"].sum() if len(executed) else 0.0
+    losses = -executed[executed["pnl"] < 0]["pnl"].sum() if len(executed) else 0.0
+    return {
+        "trades": len(executed),
+        "win_rate": (executed["r_netto"] > 0).mean() if len(executed) else np.nan,
+        "avg_r": executed["r_netto"].mean() if len(executed) else np.nan,
+        "profit_factor": wins / losses if losses > 0 else np.nan,
+        "final": equity.iloc[-1],
+        "return": equity.iloc[-1] / params.capital - 1,
+        "max_drawdown": drawdown.min(),
+        "drawdown_from": per_candle["open_time_utc"].iloc[peak],
+        "drawdown_to": per_candle["open_time_utc"].iloc[trough],
+        "max_position": executed["posizione_%_conto"].max() if len(executed) else 0.0,
+        "max_risk": executed["rischio_%_conto"].max() if len(executed) else 0.0,
+        "drawdown": drawdown,
+    }
+
+
+def plot_equity(per_candle: pd.DataFrame, stats: dict, params: Params, path: Path,
+                title: str) -> None:
+    """Prezzo, curva del capitale e drawdown: tre pannelli, un asse ciascuno."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.dates as mdates
+    import matplotlib.pyplot as plt
+
+    ink, muted, grid, axis, series = "#191919", "#666666", "#e7e7e7", "#c2c2c2", "#257de0"
+    plt.rcParams.update(
+        {
+            "font.family": "sans-serif",
+            "font.sans-serif": ["DejaVu Sans", "Arial", "Helvetica"],
+            "font.size": 9,
+            "axes.edgecolor": axis,
+            "axes.linewidth": 0.8,
+            "xtick.color": muted,
+            "ytick.color": muted,
+        }
+    )
+
+    def money(value: float, decimals: int = 0) -> str:
+        text = f"{value:,.{decimals}f}"
+        return text.replace(",", "X").replace(".", ",").replace("X", ".")
+
+    def percent(value: float, decimals: int = 2) -> str:
+        return f"{value * 100:+.{decimals}f}%".replace(".", ",")
+
+    times = pd.to_datetime(per_candle["open_time_utc"], utc=True)
+    equity = per_candle["conto"]
+    drawdown = stats["drawdown"] * 100
+
+    fig, (price_ax, equity_ax, drawdown_ax) = plt.subplots(
+        3, 1, figsize=(12, 8.6), sharex=True,
+        gridspec_kw={"height_ratios": [1.5, 2.4, 1.2], "hspace": 0.28},
+    )
+
+    price_ax.plot(times, per_candle["close"], color=ink, linewidth=0.9)
+    price_ax.set_title("Prezzo di chiusura BTC (USD)", loc="left", fontsize=10, color=ink)
+    price_ax.yaxis.set_major_formatter(lambda value, _: money(value))
+
+    equity_ax.axhline(params.capital, color=axis, linewidth=0.8)
+    equity_ax.plot(times, equity, color=series, linewidth=1.6)
+    equity_ax.set_title("Capitale (USD), posizioni aperte valutate a ogni chiusura",
+                        loc="left", fontsize=10, color=ink)
+    decimals = 0 if equity.max() - equity.min() > 50 else 2
+    equity_ax.yaxis.set_major_formatter(lambda value, _: money(value, decimals))
+    equity_ax.annotate(
+        f"{money(equity.iloc[-1], 2)} ({percent(stats['return'])})",
+        xy=(times.iloc[-1], equity.iloc[-1]), xytext=(-6, 10), textcoords="offset points",
+        ha="right", va="bottom", fontsize=9.5, color=ink, fontweight="bold",
+    )
+    equity_ax.plot([times.iloc[-1]], [equity.iloc[-1]], marker="o", markersize=5,
+                   color=series, markeredgecolor="white", markeredgewidth=1.2, clip_on=False)
+
+    drawdown_ax.fill_between(times, drawdown, 0, color=series, alpha=0.35, linewidth=0)
+    drawdown_ax.plot(times, drawdown, color=series, linewidth=1.0)
+    drawdown_ax.set_title("Drawdown dal massimo precedente (%)", loc="left",
+                          fontsize=10, color=ink)
+    trough = int(stats["drawdown"].idxmin())
+    if stats["max_drawdown"] < 0:
+        drawdown_ax.annotate(
+            f"massimo {percent(stats['max_drawdown'])}",
+            xy=(times.iloc[trough], drawdown.iloc[trough]), xytext=(8, -2),
+            textcoords="offset points", ha="left", va="top", fontsize=9, color=ink,
+        )
+        drawdown_ax.plot([times.iloc[trough]], [drawdown.iloc[trough]], marker="o",
+                         markersize=5, color=series, markeredgecolor="white",
+                         markeredgewidth=1.2)
+        drawdown_ax.set_ylim(drawdown.min() * 1.35, 0)
+    drawdown_ax.yaxis.set_major_formatter(
+        lambda value, _: f"{value:.2f}%".replace(".", ",") if abs(drawdown.min()) < 1
+        else f"{value:.0f}%"
+    )
+
+    for ax in (price_ax, equity_ax, drawdown_ax):
+        ax.grid(axis="y", color=grid, linewidth=0.8)
+        ax.set_axisbelow(True)
+        ax.tick_params(length=0)
+        for side in ("top", "right"):
+            ax.spines[side].set_visible(False)
+    drawdown_ax.xaxis.set_major_locator(mdates.AutoDateLocator(minticks=6, maxticks=12))
+    drawdown_ax.xaxis.set_major_formatter(mdates.DateFormatter("%d/%m"))
+    drawdown_ax.set_xlabel("Data (UTC)", color=muted)
+    price_ax.set_xlim(times.iloc[0], times.iloc[-1])
+
+    win_rate = "n.d." if np.isnan(stats["win_rate"]) else f"{stats['win_rate'] * 100:.0f}%"
+    subtitle = (
+        f"{stats['trades']} operazioni eseguite · {win_rate} vincenti · "
+        f"risultato {percent(stats['return'])} · drawdown massimo "
+        f"{percent(stats['max_drawdown'])} · commissioni incluse"
+    )
+    fig.subplots_adjust(left=0.08, right=0.97, top=0.875, bottom=0.07)
+    fig.text(0.08, 0.955, title, fontsize=14, fontweight="bold", color=ink, ha="left")
+    fig.text(0.08, 0.925, subtitle, fontsize=9.5, color=muted, ha="left")
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path, dpi=200, facecolor="white")
+    plt.close(fig)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -385,6 +574,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="commissione per lato in punti base (default: 4.5)")
     parser.add_argument("--capital", type=float, default=defaults.capital,
                         help="conto iniziale simulato (default: 10000)")
+    parser.add_argument("--no-plot", action="store_true",
+                        help="non genera il grafico della curva del capitale")
     parser.add_argument("--seed", type=int, default=0)
     return parser
 
@@ -415,52 +606,60 @@ def main(argv: list[str] | None = None) -> int:
               f"(ce ne sono {len(features)}).", file=sys.stderr)
         return 1
 
-    probabilities, regime_model, refits = walk_forward_probabilities(
+    probabilities, regime_model, fits = walk_forward_probabilities(
         features, args.warmup, args.refit_every, args.seed
     )
     data = add_indicators(candles, params).join(probabilities, how="inner")
     data = data.reset_index(drop=True)
 
-    per_candle, trades = backtest(data, params)
+    per_candle, trades, skipped = backtest(data, params)
+    stats = performance(per_candle, trades, params)
 
     stem = args.input.with_suffix("")
     signals_path = stem.with_name(stem.name + "_signals.csv")
     trades_path = stem.with_name(stem.name + "_trades.csv")
-    per_candle.to_csv(signals_path, index=False, float_format="%.6g")
-    trades.to_csv(trades_path, index=False, float_format="%.6g")
+    per_candle.to_csv(signals_path, index=False, float_format="%.8g")
+    trades.to_csv(trades_path, index=False, float_format="%.8g")
 
-    print(f"HMM stimato sulle prime {args.warmup} candele e ristimato {refits - 1} volte "
-          f"(ogni {args.refit_every} candele) solo su dati gia' passati")
+    print(f"HMM stimato sulle prime {args.warmup} candele e ristimato {fits['stime'] - 1} "
+          f"volte (ogni {args.refit_every} candele) solo su dati gia' passati;")
+    print(f"ristime scartate perche' senza stati di trend riconoscibili: {fits['scartate']}")
     print(f"Regole applicate a {len(data)} candele: {data['open_time_utc'].iloc[0]} -> "
           f"{data['open_time_utc'].iloc[-1]}\n")
 
-    print("Medie degli stati nell'ultima stima dell'HMM:")
+    print("Medie degli stati nell'ultima stima usata:")
     states = pd.DataFrame(
         {"rend_%": regime_model.mean_ret * 100, "vol_%": regime_model.mean_vol * 100},
         index=[regime_model.names[k] for k in range(len(STATE_NAMES))],
     ).loc[STATE_NAMES]
     print(states.to_string(float_format=lambda v: f"{v:7.3f}"))
 
-    active = (per_candle["strategia"] != "nessuna").mean() * 100
-    print(f"\nCandele con stato >= {params.threshold:.2f}: {active:.1f}% "
-          f"(nelle altre non si fa niente)")
-
-    if trades.empty:
-        print("\nNessuna operazione nel periodo.")
-    else:
-        print("\nRisultati per strategia. R = risultato medio in multipli del rischio, prima e\n"
-              "dopo le commissioni; Kelly e' calcolato su tutte le operazioni chiuse, cioe'\n"
-              "quello che dimensionerebbe la prossima operazione:")
+    if not trades.empty:
+        print("\nPer strategia, su tutti i segnali seguiti fino alla chiusura (eseguiti o solo\n"
+              "simulati). R = risultato medio in multipli del rischio, prima e dopo le\n"
+              "commissioni; Kelly e' quello che dimensionerebbe la prossima operazione:")
         print(strategy_table(trades, params).to_string(float_format=lambda v: f"{v:8.2f}"))
-        sized = trades[trades["rischio_%_conto"] > 0]
-        final = per_candle["conto"].iloc[-1] if trades.empty else trades["conto_dopo"].iloc[-1]
-        print(f"\nOperazioni totali: {len(trades)}, di cui con dimensione > 0: {len(sized)} "
-              f"(le altre sono solo simulate: Kelly non ancora stimabile o <= 0)")
-        if len(sized):
-            print(f"Posizione massima usata: {sized['posizione_%_conto'].max():.0f}% del conto, "
-                  f"rischio massimo: {sized['rischio_%_conto'].max():.2f}% del conto")
-        print(f"Conto: {params.capital:,.0f} -> {final:,.2f} "
-              f"({(final / params.capital - 1) * 100:+.2f}%)")
+
+    not_executed = sum(skipped.values())
+    active = (per_candle["strategia"] != "nessuna").mean() * 100
+    print(f"\nBACKTEST (commissioni {params.fee_bps:g} punti base per lato incluse, "
+          f"tetto {params.max_fraction * 100:g}% su: {params.cap_mode})")
+    print(f"  Operazioni eseguite:   {stats['trades']}")
+    print(f"  Segnali saltati:       {not_executed}")
+    for reason, label in SKIP_REASONS.items():
+        print(f"    {skipped[reason]:>6}  {label}")
+    print(f"  Candele sotto soglia:  {100 - active:.1f}% (stato piu' probabile < "
+          f"{params.threshold:.2f})")
+    if stats["trades"]:
+        print(f"  Percentuale vincenti:  {stats['win_rate'] * 100:.1f}%")
+        print(f"  R medio netto:         {stats['avg_r']:+.2f}")
+        print(f"  Profit factor:         {stats['profit_factor']:.2f}")
+        print(f"  Posizione massima:     {stats['max_position']:.1f}% del conto "
+              f"(rischio massimo {stats['max_risk']:.2f}%)")
+    print(f"  Conto:                 {params.capital:,.0f} -> {stats['final']:,.2f} "
+          f"({stats['return'] * 100:+.2f}%)")
+    print(f"  Drawdown massimo:      {stats['max_drawdown'] * 100:.2f}% "
+          f"(dal {stats['drawdown_from']} al {stats['drawdown_to']})")
 
     last = per_candle.iloc[-1]
     print(f"\nUltima candela ({last['open_time_utc']}): stato "
@@ -480,6 +679,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  -> strategia '{last['strategia']}' attiva, ma nessun ingresso su questa candela.")
 
     print(f"\nDecisioni per candela in {signals_path}\nOperazioni in {trades_path}")
+    if not args.no_plot:
+        plot_path = stem.with_name(stem.name + "_equity.png")
+        period = (f"{pd.to_datetime(per_candle['open_time_utc'].iloc[0]):%d/%m/%Y} – "
+                  f"{pd.to_datetime(per_candle['open_time_utc'].iloc[-1]):%d/%m/%Y}")
+        plot_equity(per_candle, stats, params, plot_path,
+                    title=f"Backtest {args.input.stem.replace('_', ' ')} · {period}")
+        print(f"Curva del capitale in {plot_path}")
     return 0
 
 

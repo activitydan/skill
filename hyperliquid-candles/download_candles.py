@@ -5,11 +5,17 @@ Usa solo l'endpoint pubblico `POST https://api.hyperliquid.xyz/info`
 (`type: candleSnapshot`): nessuna chiave, nessun account, nessuna dipendenza
 esterna (solo libreria standard di Python 3.9+).
 
+Hyperliquid conserva solo le ~5000 candele piu' recenti per intervallo (circa
+17 giorni a 5 minuti). Per uno storico piu' lungo si puo' usare `--source
+coinbase`: stesso formato di CSV, dati spot <COIN>-USD dall'API pubblica di
+Coinbase Exchange (anche questa senza chiavi).
+
 Esempi:
     python3 download_candles.py                       # BTC, 5m, ultimi 7 giorni
     python3 download_candles.py --days 17             # tutto lo storico disponibile
     python3 download_candles.py --start 2026-12-01 --end 2026-12-05
     python3 download_candles.py --coin ETH --interval 15m -o data/ETH_15m.csv
+    python3 download_candles.py --source coinbase --days 190   # ~6 mesi a 5m
 
 Se il CSV di destinazione esiste gia', le nuove candele vengono unite a quelle
 presenti (chiave: orario di apertura), cosi' eseguendo lo script periodicamente
@@ -25,11 +31,16 @@ import os
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 API_URL = "https://api.hyperliquid.xyz/info"
+COINBASE_URL = "https://api.exchange.coinbase.com/products/{product}/candles"
+COINBASE_MAX_CANDLES = 300  # massimo di candele per richiesta
+COINBASE_INTERVALS = ("1m", "5m", "15m", "1h", "1d")
+USER_AGENT = "candle-downloader/1.0"
 
 # L'API restituisce al massimo 5000 candele per richiesta e conserva solo
 # le ~5000 candele piu' recenti per ogni intervallo.
@@ -64,15 +75,31 @@ CSV_FIELDS = [
 RETRYABLE_STATUS = {429, 500, 502, 503, 504}
 
 
-def post_info(payload: dict, timeout: float = 30.0, max_retries: int = 5):
-    """POST all'endpoint /info con retry esponenziale sugli errori temporanei."""
-    body = json.dumps(payload).encode("utf-8")
+def post_info(payload: dict):
+    """POST all'endpoint /info di Hyperliquid."""
+    return request_json(
+        API_URL,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        service="Hyperliquid",
+    )
+
+
+def request_json(
+    url: str,
+    data: bytes | None = None,
+    headers: dict | None = None,
+    service: str = "API",
+    timeout: float = 30.0,
+    max_retries: int = 5,
+):
+    """Richiesta HTTP con risposta JSON e retry esponenziale sugli errori temporanei."""
     for attempt in range(max_retries):
         request = urllib.request.Request(
-            API_URL,
-            data=body,
-            headers={"Content-Type": "application/json"},
-            method="POST",
+            url,
+            data=data,
+            headers={"User-Agent": USER_AGENT, **(headers or {})},
+            method="POST" if data is not None else "GET",
         )
         try:
             with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -81,17 +108,17 @@ def post_info(payload: dict, timeout: float = 30.0, max_retries: int = 5):
             if exc.code not in RETRYABLE_STATUS or attempt == max_retries - 1:
                 detail = exc.read().decode("utf-8", "replace")[:300]
                 hint = (
-                    " (l'API risponde 500 anche quando l'asset non esiste: "
+                    " (l'API risponde cosi' anche quando l'asset non esiste: "
                     "controlla --coin)"
-                    if exc.code == 500
+                    if exc.code in (404, 500)
                     else ""
                 )
                 raise RuntimeError(
-                    f"HTTP {exc.code} da Hyperliquid: {detail}{hint}"
+                    f"HTTP {exc.code} da {service}: {detail}{hint}"
                 ) from exc
         except (urllib.error.URLError, TimeoutError) as exc:
             if attempt == max_retries - 1:
-                raise RuntimeError(f"Errore di rete verso {API_URL}: {exc}") from exc
+                raise RuntimeError(f"Errore di rete verso {service}: {exc}") from exc
         time.sleep(2**attempt)
     raise RuntimeError("Numero massimo di tentativi superato")  # pragma: no cover
 
@@ -133,6 +160,51 @@ def fetch_candles(coin: str, interval: str, start_ms: int, end_ms: int) -> list[
 
     # L'API include anche la candela che apre esattamente a end_ms: la escludiamo
     # cosi' il periodo e' [start, end) e intervalli adiacenti non si sovrappongono.
+    return [by_open_time[t] for t in sorted(by_open_time) if start_ms <= t < end_ms]
+
+
+def fetch_coinbase_candles(coin: str, interval: str, start_ms: int, end_ms: int) -> list[dict]:
+    """Scarica le candele spot <coin>-USD da Coinbase Exchange, a blocchi.
+
+    Restituisce le candele nello stesso formato di Hyperliquid, cosi' il resto
+    dello script le tratta allo stesso modo. Coinbase non pubblica il numero di
+    scambi per candela (campo vuoto) e omette le candele senza scambi.
+    """
+    step = INTERVAL_MS[interval]
+    url = COINBASE_URL.format(product=f"{coin.upper()}-USD")
+    by_open_time: dict[int, dict] = {}
+    cursor = start_ms - start_ms % step
+    chunk = 0
+
+    while cursor < end_ms:
+        last = min(cursor + (COINBASE_MAX_CANDLES - 1) * step, end_ms)
+        query = urllib.parse.urlencode(
+            {
+                "granularity": step // 1000,
+                "start": format_utc(cursor),
+                "end": format_utc(last),
+            }
+        )
+        batch = request_json(f"{url}?{query}", service="Coinbase")
+        if not isinstance(batch, list):
+            raise RuntimeError(f"Risposta inattesa da Coinbase: {str(batch)[:300]}")
+        # Ogni riga: [tempo in secondi, minimo, massimo, apertura, chiusura, volume]
+        for seconds, low, high, open_, close, volume in batch:
+            open_ms = int(seconds) * 1000
+            by_open_time[open_ms] = {
+                "t": open_ms, "T": open_ms + step - 1,
+                "o": str(open_), "h": str(high), "l": str(low), "c": str(close),
+                "v": str(volume), "n": "",
+            }
+        chunk += 1
+        if chunk % 25 == 0 or last >= end_ms:
+            print(
+                f"  ricevute {len(by_open_time):>6} candele fino a {format_utc(last)}",
+                file=sys.stderr,
+            )
+        cursor += COINBASE_MAX_CANDLES * step
+        time.sleep(0.12)  # resta ben sotto il limite pubblico di richieste
+
     return [by_open_time[t] for t in sorted(by_open_time) if start_ms <= t < end_ms]
 
 
@@ -203,6 +275,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Scarica candele da Hyperliquid (API pubblica) in un file CSV."
     )
+    parser.add_argument(
+        "--source",
+        default="hyperliquid",
+        choices=["hyperliquid", "coinbase"],
+        help="fonte dei dati: hyperliquid (default, ~5000 candele recenti) oppure "
+        "coinbase (spot <COIN>-USD, storico lungo)",
+    )
     parser.add_argument("--coin", default="BTC", help="asset (default: BTC)")
     parser.add_argument(
         "--interval",
@@ -223,7 +302,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--end", type=parse_datetime, help="fine, ISO 8601 UTC (default: adesso)"
     )
     parser.add_argument(
-        "-o", "--output", type=Path, help="CSV di destinazione (default: data/<COIN>_<INTERVALLO>.csv)"
+        "-o", "--output", type=Path,
+        help="CSV di destinazione (default: data/<COIN>_<INTERVALLO>.csv, con suffisso "
+        "_coinbase per quella fonte)",
     )
     parser.add_argument(
         "--overwrite",
@@ -252,21 +333,32 @@ def main(argv: list[str] | None = None) -> int:
         print("Errore: l'inizio deve precedere la fine.", file=sys.stderr)
         return 2
 
-    output = args.output or Path("data") / f"{args.coin}_{args.interval}.csv"
+    coinbase = args.source == "coinbase"
+    if coinbase and args.interval not in COINBASE_INTERVALS:
+        print(
+            f"Errore: con --source coinbase gli intervalli disponibili sono "
+            f"{', '.join(COINBASE_INTERVALS)}.",
+            file=sys.stderr,
+        )
+        return 2
+    suffix = "_coinbase" if coinbase else ""
+    output = args.output or Path("data") / f"{args.coin}_{args.interval}{suffix}.csv"
 
     print(
-        f"Scarico {args.coin} {args.interval} da {format_utc(start_ms)} "
-        f"a {format_utc(end_ms)}...",
+        f"Scarico {args.coin} {args.interval} da {args.source}, da "
+        f"{format_utc(start_ms)} a {format_utc(end_ms)}...",
         file=sys.stderr,
     )
     try:
-        candles = fetch_candles(args.coin, args.interval, start_ms, end_ms)
+        fetch = fetch_coinbase_candles if coinbase else fetch_candles
+        candles = fetch(args.coin, args.interval, start_ms, end_ms)
         if not args.include_open:
             candles = [c for c in candles if int(c["T"]) < now_ms]
         if not candles:
             print(
-                "Nessuna candela restituita: controlla il nome dell'asset e il periodo "
-                "(l'API conserva solo le ~5000 candele piu' recenti).",
+                "Nessuna candela restituita: controlla il nome dell'asset e il periodo"
+                + ("." if coinbase else
+                   " (Hyperliquid conserva solo le ~5000 candele piu' recenti)."),
                 file=sys.stderr,
             )
             return 1
@@ -286,7 +378,9 @@ def main(argv: list[str] | None = None) -> int:
     if first_ms - start_ms > INTERVAL_MS[args.interval]:
         print(
             f"Nota: la prima candela disponibile e' del {format_utc(first_ms)}; "
-            "l'API non conserva dati piu' vecchi per questo intervallo.",
+            + ("non ci sono dati precedenti per questo periodo." if coinbase else
+               "Hyperliquid non conserva dati piu' vecchi per questo intervallo; "
+               "per uno storico piu' lungo usa --source coinbase."),
             file=sys.stderr,
         )
     print(
