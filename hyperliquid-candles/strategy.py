@@ -30,7 +30,7 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -58,6 +58,7 @@ class Params:
     kelly_min_trades: int = 10  # operazioni chiuse necessarie per stimare Kelly
     max_fraction: float = 0.05  # tetto: 5% del conto
     cap_mode: str = "posizione"  # a cosa si applicano Half-Kelly e tetto (vedi position_size)
+    sizing: str = "kelly"       # "kelly" = Half-Kelly; "fissa" = sempre il tetto (confronto)
     capital: float = 10_000.0
 
 
@@ -280,20 +281,23 @@ def backtest(data: pd.DataFrame, params: Params) -> tuple[pd.DataFrame, pd.DataF
                 skipped["rapporto_basso"] += 1
             else:
                 kelly = kelly_estimate(closed_r[pending.strategy], params)
-                if kelly["n"] < params.kelly_min_trades:
+                fraction = params.max_fraction if params.sizing == "fissa" else kelly["fraction"]
+                if params.sizing == "fissa":
+                    skip = ""
+                elif kelly["n"] < params.kelly_min_trades:
                     skip = "kelly_non_stimabile"
-                elif kelly["fraction"] <= 0:
+                elif fraction <= 0:
                     skip = "kelly_non_positivo"
-                elif any(p["risk_fraction"] > 0 for p in open_positions.values()):
-                    skip = "altra_posizione"
                 else:
                     skip = ""
+                if not skip and any(p["risk_fraction"] > 0 for p in open_positions.values()):
+                    skip = "altra_posizione"
                 if skip:
                     skipped[skip] += 1
                     risk_fraction = notional_fraction = 0.0
                 else:
                     risk_fraction, notional_fraction = position_size(
-                        kelly["fraction"], risk_per_unit / entry, params
+                        fraction, risk_per_unit / entry, params
                     )
                 open_positions[pending.strategy] = {
                     "strategy": pending.strategy, "side": side, "entry": entry,
@@ -441,8 +445,13 @@ def performance(per_candle: pd.DataFrame, trades: pd.DataFrame, params: Params) 
 
 
 def plot_equity(per_candle: pd.DataFrame, stats: dict, params: Params, path: Path,
-                title: str) -> None:
-    """Prezzo, curva del capitale e drawdown: tre pannelli, un asse ciascuno."""
+                title: str, reference: pd.DataFrame | None = None,
+                reference_stats: dict | None = None) -> None:
+    """Prezzo, curva del capitale e drawdown: tre pannelli, un asse ciascuno.
+
+    `reference` e' il conto del confronto a dimensione fissa (tutti i segnali
+    eseguiti): stessa unita' e stesso asse della curva principale.
+    """
     import matplotlib
 
     matplotlib.use("Agg")
@@ -450,6 +459,9 @@ def plot_equity(per_candle: pd.DataFrame, stats: dict, params: Params, path: Pat
     import matplotlib.pyplot as plt
 
     ink, muted, grid, axis, series = "#191919", "#666666", "#e7e7e7", "#c2c2c2", "#257de0"
+    reference_color = "#f47230"
+    main_label = "Regole con Half-Kelly"
+    reference_label = f"Tutti i segnali a dimensione fissa ({params.max_fraction * 100:g}%)"
     plt.rcParams.update(
         {
             "font.family": "sans-serif",
@@ -482,37 +494,59 @@ def plot_equity(per_candle: pd.DataFrame, stats: dict, params: Params, path: Pat
     price_ax.set_title("Prezzo di chiusura BTC (USD)", loc="left", fontsize=10, color=ink)
     price_ax.yaxis.set_major_formatter(lambda value, _: money(value))
 
+    curves = [(equity, drawdown, stats, series, main_label)]
+    if reference is not None:
+        curves.insert(0, (reference["conto"], reference_stats["drawdown"] * 100,
+                          reference_stats, reference_color, reference_label))
+    lowest = min(curve[0].min() for curve in curves)
+    highest = max(curve[0].max() for curve in curves)
+    deepest = min(curve[1].min() for curve in curves)
+
     equity_ax.axhline(params.capital, color=axis, linewidth=0.8)
-    equity_ax.plot(times, equity, color=series, linewidth=1.6)
     equity_ax.set_title("Capitale (USD), posizioni aperte valutate a ogni chiusura",
                         loc="left", fontsize=10, color=ink)
-    decimals = 0 if equity.max() - equity.min() > 50 else 2
+    decimals = 0 if highest - lowest > 50 else 2
     equity_ax.yaxis.set_major_formatter(lambda value, _: money(value, decimals))
-    equity_ax.annotate(
-        f"{money(equity.iloc[-1], 2)} ({percent(stats['return'])})",
-        xy=(times.iloc[-1], equity.iloc[-1]), xytext=(-6, 10), textcoords="offset points",
-        ha="right", va="bottom", fontsize=9.5, color=ink, fontweight="bold",
+    worst = " · ".join(
+        f"{'Half-Kelly' if label == main_label else 'dimensione fissa'} "
+        f"{percent(curve_stats['max_drawdown'])}"
+        for _, _, curve_stats, _, label in reversed(curves)
     )
-    equity_ax.plot([times.iloc[-1]], [equity.iloc[-1]], marker="o", markersize=5,
-                   color=series, markeredgecolor="white", markeredgewidth=1.2, clip_on=False)
-
-    drawdown_ax.fill_between(times, drawdown, 0, color=series, alpha=0.35, linewidth=0)
-    drawdown_ax.plot(times, drawdown, color=series, linewidth=1.0)
-    drawdown_ax.set_title("Drawdown dal massimo precedente (%)", loc="left",
-                          fontsize=10, color=ink)
-    trough = int(stats["drawdown"].idxmin())
-    if stats["max_drawdown"] < 0:
-        drawdown_ax.annotate(
-            f"massimo {percent(stats['max_drawdown'])}",
-            xy=(times.iloc[trough], drawdown.iloc[trough]), xytext=(8, -2),
-            textcoords="offset points", ha="left", va="top", fontsize=9, color=ink,
+    drawdown_ax.set_title(f"Drawdown dal massimo precedente (%). Massimo: {worst}",
+                          loc="left", fontsize=10, color=ink)
+    for values, losses, curve_stats, color, label in curves:
+        is_main = label == main_label
+        equity_ax.plot(times, values, color=color, linewidth=1.6, label=label)
+        equity_ax.plot([times.iloc[-1]], [values.iloc[-1]], marker="o", markersize=5,
+                       color=color, markeredgecolor="white", markeredgewidth=1.2,
+                       clip_on=False)
+        # Etichetta di fine linea: la curva che finisce piu' in alto la porta sopra,
+        # l'altra sotto, cosi' non si sovrappongono.
+        above = values.iloc[-1] >= max(curve[0].iloc[-1] for curve in curves)
+        equity_ax.annotate(
+            f"{money(values.iloc[-1], 2)} ({percent(curve_stats['return'])})",
+            xy=(times.iloc[-1], values.iloc[-1]),
+            xytext=(-6, 9 if above else -14), textcoords="offset points",
+            ha="right", va="bottom" if above else "top",
+            fontsize=9.5, color=ink, fontweight="bold",
         )
-        drawdown_ax.plot([times.iloc[trough]], [drawdown.iloc[trough]], marker="o",
-                         markersize=5, color=series, markeredgecolor="white",
-                         markeredgewidth=1.2)
-        drawdown_ax.set_ylim(drawdown.min() * 1.35, 0)
+        drawdown_ax.plot(times, losses, color=color, linewidth=1.2)
+        trough = int(losses.idxmin())
+        if curve_stats["max_drawdown"] < 0:  # il punto segna il minimo
+            drawdown_ax.plot([times.iloc[trough]], [losses.iloc[trough]], marker="o",
+                             markersize=5, color=color, markeredgecolor="white",
+                             markeredgewidth=1.2)
+    # Margine verticale perche' le etichette di fine linea stiano dentro il riquadro.
+    span = max(highest - lowest, 1e-9)
+    equity_ax.set_ylim(lowest - 0.16 * span, highest + 0.14 * span)
+    if reference is not None:
+        handles, labels = equity_ax.get_legend_handles_labels()
+        equity_ax.legend(handles[::-1], labels[::-1], loc="lower left", frameon=False,
+                         fontsize=9, labelcolor=ink, handlelength=1.6)
+    if deepest < 0:
+        drawdown_ax.set_ylim(deepest * 1.2, 0)
     drawdown_ax.yaxis.set_major_formatter(
-        lambda value, _: f"{value:.2f}%".replace(".", ",") if abs(drawdown.min()) < 1
+        lambda value, _: f"{value:.2f}%".replace(".", ",") if abs(deepest) < 1
         else f"{value:.0f}%"
     )
 
@@ -614,6 +648,9 @@ def main(argv: list[str] | None = None) -> int:
 
     per_candle, trades, skipped = backtest(data, params)
     stats = performance(per_candle, trades, params)
+    # Confronto: stesse regole, ma ogni segnale eseguito sempre alla dimensione massima.
+    fixed_candles, fixed_trades, _ = backtest(data, replace(params, sizing="fissa"))
+    fixed = performance(fixed_candles, fixed_trades, params)
 
     stem = args.input.with_suffix("")
     signals_path = stem.with_name(stem.name + "_signals.csv")
@@ -660,6 +697,15 @@ def main(argv: list[str] | None = None) -> int:
           f"({stats['return'] * 100:+.2f}%)")
     print(f"  Drawdown massimo:      {stats['max_drawdown'] * 100:.2f}% "
           f"(dal {stats['drawdown_from']} al {stats['drawdown_to']})")
+    print(f"\nCONFRONTO: stesse regole senza Half-Kelly, ogni segnale eseguito con dimensione "
+          f"fissa {params.max_fraction * 100:g}% ({params.cap_mode})")
+    print(f"  Operazioni eseguite:   {fixed['trades']}")
+    if fixed["trades"]:
+        print(f"  Percentuale vincenti:  {fixed['win_rate'] * 100:.1f}%")
+        print(f"  R medio netto:         {fixed['avg_r']:+.2f}")
+    print(f"  Conto:                 {params.capital:,.0f} -> {fixed['final']:,.2f} "
+          f"({fixed['return'] * 100:+.2f}%)")
+    print(f"  Drawdown massimo:      {fixed['max_drawdown'] * 100:.2f}%")
 
     last = per_candle.iloc[-1]
     print(f"\nUltima candela ({last['open_time_utc']}): stato "
@@ -684,7 +730,8 @@ def main(argv: list[str] | None = None) -> int:
         period = (f"{pd.to_datetime(per_candle['open_time_utc'].iloc[0]):%d/%m/%Y} – "
                   f"{pd.to_datetime(per_candle['open_time_utc'].iloc[-1]):%d/%m/%Y}")
         plot_equity(per_candle, stats, params, plot_path,
-                    title=f"Backtest {args.input.stem.replace('_', ' ')} · {period}")
+                    title=f"Backtest {args.input.stem.replace('_', ' ')} · {period}",
+                    reference=fixed_candles, reference_stats=fixed)
         print(f"Curva del capitale in {plot_path}")
     return 0
 

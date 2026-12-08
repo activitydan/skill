@@ -141,6 +141,7 @@ Una sola posizione reale alla volta. Si esce su stop, obiettivo, oppure se compa
 - *Operazioni eseguite*: quelle con dimensione > 0; su queste si calcolano percentuale di vincenti, R medio e profit factor.
 - *Segnali saltati*, per motivo: stato sotto la soglia di probabilità (contati una volta per episodio), Half-Kelly non ancora stimabile, Half-Kelly ≤ 0, un'altra posizione già aperta, obiettivo più vicino dello stop.
 - *Drawdown massimo*: massima discesa del conto dal suo massimo precedente, con le posizioni aperte valutate a ogni chiusura di candela.
+- *Confronto a dimensione fissa*: le stesse regole senza Half-Kelly, con ogni segnale eseguito sempre alla dimensione massima (5%). Serve a vedere cosa fanno le strategie quando Half-Kelly tiene il conto fermo; nel grafico è la seconda curva.
 
 I parametri delle regole (EMA, ATR, ampiezze, rapporto rischio/rendimento) sono valori di partenza ragionevoli nella classe `Params`, non ottimizzati: con pochi giorni di storico qualsiasi ottimizzazione sarebbe adattamento ai dati.
 
