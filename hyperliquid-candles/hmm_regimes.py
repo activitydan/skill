@@ -152,6 +152,47 @@ def filtered_probabilities(model: GaussianHMM, observations: np.ndarray) -> np.n
     return probabilities
 
 
+class RegimeModel:
+    """HMM addestrato + standardizzazione + nomi degli stati.
+
+    Si addestra su un insieme di feature e si puo' poi applicare ad altre
+    candele (es. addestramento sul passato, probabilita' sulle candele nuove).
+    """
+
+    def __init__(self, features: pd.DataFrame, init: str, n_init: int, seed: int):
+        # Il modello lavora su rendimento e log-volatilita' standardizzati: la
+        # volatilita' e' molto asimmetrica e il logaritmo la rende piu' gaussiana.
+        model_input = self._model_input(features)
+        self.center = model_input.mean().to_numpy()
+        self.scale = model_input.std().to_numpy()
+        self.hmm = fit_hmm(self.observations(features), init, n_init, seed)
+        # Medie degli stati riportate nelle unita' originali.
+        means = self.hmm.means_ * self.scale + self.center
+        self.mean_ret, self.mean_vol = means[:, 0], np.exp(means[:, 1])
+        self.names = name_states(self.mean_ret, self.mean_vol)
+
+    @staticmethod
+    def _model_input(features: pd.DataFrame) -> pd.DataFrame:
+        return pd.DataFrame(
+            {"ret": features["ret"], "log_vol": np.log(features["vol"].clip(lower=1e-12))}
+        )
+
+    def observations(self, features: pd.DataFrame) -> np.ndarray:
+        return ((self._model_input(features) - self.center) / self.scale).to_numpy()
+
+    def probabilities(self, features: pd.DataFrame, causal: bool) -> pd.DataFrame:
+        """Probabilita' di ogni stato per candela, colonne `p_<nome stato>`."""
+        observations = self.observations(features)
+        raw = (
+            filtered_probabilities(self.hmm, observations)
+            if causal
+            else self.hmm.predict_proba(observations)
+        )
+        columns = {f"p_{name}": raw[:, index] for index, name in self.names.items()}
+        table = pd.DataFrame(columns, index=features.index)
+        return table[[f"p_{name}" for name in STATE_NAMES]]
+
+
 def summarize(
     model: GaussianHMM,
     names: dict[int, str],
@@ -342,28 +383,14 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
-    # Il modello lavora su rendimento e log-volatilita' standardizzati: la
-    # volatilita' e' molto asimmetrica e il logaritmo la rende piu' gaussiana.
-    model_input = pd.DataFrame(
-        {"ret": features["ret"], "log_vol": np.log(features["vol"].clip(lower=1e-12))}
-    )
-    center, scale = model_input.mean(), model_input.std()
-    observations = ((model_input - center) / scale).to_numpy()
-
-    model = fit_hmm(observations, args.init, args.n_init, args.seed)
+    regime_model = RegimeModel(features, args.init, args.n_init, args.seed)
+    model, names = regime_model.hmm, regime_model.names
+    mean_ret, mean_vol = regime_model.mean_ret, regime_model.mean_vol
+    observations = regime_model.observations(features)
     if not model.monitor_.converged:
         print("Attenzione: EM non e' arrivato a convergenza.", file=sys.stderr)
 
-    # Medie degli stati riportate nelle unita' originali.
-    means = model.means_ * scale.to_numpy() + center.to_numpy()
-    mean_ret, mean_vol = means[:, 0], np.exp(means[:, 1])
-    names = name_states(mean_ret, mean_vol)
-
-    probabilities = (
-        filtered_probabilities(model, observations)
-        if args.causal
-        else model.predict_proba(observations)
-    )
+    probabilities = regime_model.probabilities(features, args.causal)
     kept = candles.loc[features.index]
     result = pd.DataFrame(
         {
@@ -374,9 +401,9 @@ def main(argv: list[str] | None = None) -> int:
             "vol": features["vol"].to_numpy(),
         }
     )
-    for index, name in names.items():
-        result[f"p_{name}"] = probabilities[:, index]
-    probability_columns = [f"p_{name}" for name in STATE_NAMES]
+    probability_columns = list(probabilities.columns)
+    for column in probability_columns:
+        result[column] = probabilities[column].to_numpy()
     result = result[
         ["open_time_ms", "open_time_utc", "close", "ret", "vol", *probability_columns]
     ]
